@@ -675,10 +675,17 @@ class PythonInterpreter:
     _MAX_SKIP_LINES = 100
 
     def _read_response_line(self, context: str) -> str:
-        """Read one stdout line from Deno or raise a process-level error."""
-        response_line = self.deno_process.stdout.readline().strip()
-        if response_line:
-            return response_line
+        """Read one stdout line from Deno or raise a process-level error.
+
+        ``readline()`` returns ``""`` only on EOF; a blank/whitespace-only line
+        (``"\\n"`` or ``"   \\n"``) is non-JSON noise and is returned unstripped
+        so the caller's parse loop skips it like any other non-JSON line.
+        """
+        line = self.deno_process.stdout.readline()
+        if line.strip():
+            return line.strip()
+        if line != "":
+            return line
 
         diagnostic = f" (last sandbox diagnostic: {self._last_diagnostic})" if self._last_diagnostic else ""
         exit_code = self.deno_process.poll()

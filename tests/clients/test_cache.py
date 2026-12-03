@@ -554,6 +554,9 @@ def test_restricted_top_level_array_degrades_to_miss_in_unrestricted_mode(tmp_pa
         disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
         restrict_pickle=False,
     )
+    # The entry must be present before the cross-mode read; else the miss
+    # and deletion checks below would pass trivially if the write had failed.
+    assert key in unrestricted.disk_cache
     assert unrestricted.get(request) is None
     # The unreadable entry is deleted so the crash does not repeat indefinitely.
     assert key not in unrestricted.disk_cache
@@ -576,6 +579,7 @@ def test_restricted_nested_array_degrades_to_miss_in_unrestricted_mode(tmp_path)
         restrict_pickle=True,
     )
     restricted.put(request, value)
+    key = restricted.cache_key(request)
     restricted.disk_cache.close()
 
     unrestricted = Cache(
@@ -583,6 +587,9 @@ def test_restricted_nested_array_degrades_to_miss_in_unrestricted_mode(tmp_path)
         disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
         restrict_pickle=False,
     )
+    # The entry must be present before the cross-mode read; else the miss
+    # check below would pass trivially if the write had failed.
+    assert key in unrestricted.disk_cache
     assert unrestricted.get(request) is None
 
 
@@ -600,6 +607,7 @@ def test_unrestricted_array_degrades_to_miss_in_restricted_mode(tmp_path):
         restrict_pickle=False,
     )
     unrestricted.put(request, np.arange(3, dtype=np.float32))
+    key = unrestricted.cache_key(request)
     unrestricted.disk_cache.close()
 
     restricted = Cache(
@@ -607,6 +615,9 @@ def test_unrestricted_array_degrades_to_miss_in_restricted_mode(tmp_path):
         disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
         restrict_pickle=True,
     )
+    # The entry must be present before the cross-mode read; else the miss
+    # check below would pass trivially if the write had failed.
+    assert key in restricted.disk_cache
     assert restricted.get(request) is None
 
 

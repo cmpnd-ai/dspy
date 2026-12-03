@@ -510,6 +510,106 @@ def test_restricted_and_unrestricted_share_wire_format(tmp_path):
     assert restricted.get(request) == {"value": "hello"}
 
 
+def test_restricted_to_unrestricted_plain_values_roundtrip(tmp_path):
+    """Plain builtin values written in restricted mode remain readable in unrestricted mode."""
+    shared_dir = tmp_path / "shared"
+    request = {"model": "test", "prompt": "plain"}
+
+    restricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=True,
+    )
+    restricted.put(request, {"value": "hello"})
+    restricted.disk_cache.close()
+
+    unrestricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=False,
+    )
+    assert unrestricted.get(request) == {"value": "hello"}
+
+
+def test_restricted_top_level_array_degrades_to_miss_in_unrestricted_mode(tmp_path):
+    """A restricted-mode NumPy array entry (raw .npy bytes tagged MODE_PICKLE) reads
+    as a miss after switching to restrict_pickle=False on the same cache dir, instead
+    of raising pickle.UnpicklingError. The unreadable entry is deleted so it does not
+    keep crashing on subsequent reads."""
+    np = pytest.importorskip("numpy")
+    shared_dir = tmp_path / "shared"
+    request = {"model": "test", "prompt": "top_level_array"}
+
+    restricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=True,
+    )
+    restricted.put(request, np.arange(3, dtype=np.float32))
+    key = restricted.cache_key(request)
+    restricted.disk_cache.close()
+
+    unrestricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=False,
+    )
+    assert unrestricted.get(request) is None
+    # The unreadable entry is deleted so the crash does not repeat indefinitely.
+    assert key not in unrestricted.disk_cache
+    # A subsequent read still degrades to a miss without raising.
+    assert unrestricted.get(request) is None
+
+
+def test_restricted_nested_array_degrades_to_miss_in_unrestricted_mode(tmp_path):
+    """Restricted-mode nested NumPy arrays (a pickle stream with persistent-id
+    references tagged MODE_PICKLE) read as a miss after switching to
+    restrict_pickle=False, instead of raising pickle.UnpicklingError."""
+    np = pytest.importorskip("numpy")
+    shared_dir = tmp_path / "shared"
+    request = {"model": "test", "prompt": "nested_arrays"}
+    value = {"embeddings": [np.array([1, 2], dtype=np.int32), {"second": np.array([3.5])}]}
+
+    restricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=True,
+    )
+    restricted.put(request, value)
+    restricted.disk_cache.close()
+
+    unrestricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=False,
+    )
+    assert unrestricted.get(request) is None
+
+
+def test_unrestricted_array_degrades_to_miss_in_restricted_mode(tmp_path):
+    """Symmetry: an unrestricted-mode NumPy array entry (plain pickle) reads as a miss
+    in restricted mode, instead of raising. This was already handled via
+    DeserializationError; it must remain a miss after the broadened exception handler."""
+    np = pytest.importorskip("numpy")
+    shared_dir = tmp_path / "shared"
+    request = {"model": "test", "prompt": "unrestricted_array"}
+
+    unrestricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=False,
+    )
+    unrestricted.put(request, np.arange(3, dtype=np.float32))
+    unrestricted.disk_cache.close()
+
+    restricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=shared_dir, disk_size_limit_bytes=1024 * 1024,
+        restrict_pickle=True,
+    )
+    assert restricted.get(request) is None
+
+
 @dataclass
 class _UnlistedDataclass:
     value: int

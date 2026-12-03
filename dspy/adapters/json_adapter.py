@@ -127,14 +127,22 @@ class JSONAdapter(ChatAdapter):
         return self.format_field_with_value(fields_with_values, role="assistant")
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
-        fields = json_repair.loads(completion)
+        try:
+            fields = json_repair.loads(completion)
 
-        if not isinstance(fields, dict):
-            pattern = r"\{(?:[^{}]|(?R))*\}"
-            match = regex.search(pattern, completion, regex.DOTALL)
-            if match:
-                completion = match.group(0)
-                fields = json_repair.loads(completion)
+            if not isinstance(fields, dict):
+                pattern = r"\{(?:[^{}]|(?R))*\}"
+                match = regex.search(pattern, completion, regex.DOTALL)
+                if match:
+                    completion = match.group(0)
+                    fields = json_repair.loads(completion)
+        except (ValueError, RecursionError) as exc:
+            raise AdapterParseError(
+                adapter_name="JSONAdapter",
+                signature=signature,
+                lm_response=completion,
+                message=f"Failed to parse JSON response: {exc}",
+            ) from exc
 
         if not isinstance(fields, dict):
             raise AdapterParseError(
@@ -151,7 +159,7 @@ class JSONAdapter(ChatAdapter):
             if k in signature.output_fields:
                 try:
                     fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     raise AdapterParseError(
                         adapter_name=type(self).__name__, signature=signature, lm_response=completion,
                         message=f"Failed to parse field {k}: {exc}", parsed_result=fields,

@@ -174,7 +174,7 @@ class XMLAdapter(ChatAdapter):
                         error = e
                 else:
                     raise error
-        except (ET.ParseError, ValueError) as e:
+        except (ET.ParseError, ValueError, RecursionError) as e:
             raise AdapterParseError(
                 adapter_name="XMLAdapter",
                 signature=signature,

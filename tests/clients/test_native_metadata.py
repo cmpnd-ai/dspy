@@ -173,6 +173,57 @@ def test_gemini_reasoning_is_part_of_canonical_output(token_rates):
     assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
 
 
+@pytest.mark.parametrize(
+    "provider_data",
+    [
+        {},
+        {"usageMetadata": {"serviceTier": "unspecified"}},
+        {"usageMetadata": {"serviceTier": "standard"}},
+        {"usageMetadata": {"serviceTier": "default"}},
+        {"usageMetadata": {"serviceTier": "auto"}},
+        {"usageMetadata": {"serviceTier": "ON_DEMAND"}},
+        {"service_tier": "default"},
+        {"service_tier": "standard"},
+        {"service_tier": "auto"},
+        {"service_tier": "ON_DEMAND"},
+    ],
+)
+def test_gemini_default_service_tier_is_priced_like_omitted(token_rates, provider_data):
+    # Gemini's documented default-tier enum value "unspecified" (and every other
+    # provider's default-tier spelling) must be normalized to standard pricing,
+    # not rejected as an unrecognised tier.
+    from dataclasses import replace
+
+    base = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40, reasoning_tokens=10)
+    cost, details = estimate_cost(
+        replace(base, provider_data=provider_data), provider="gemini", requested_model=base.model
+    )
+    assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
+    assert details["kind"] == "estimate"
+    assert details["model"] == "gemini-2.5-flash"
+
+
+@pytest.mark.parametrize("provider_data", [{"usageMetadata": {"serviceTier": "unspecified"}}, {}])
+def test_gemini_default_tier_response_keeps_combine_total_non_none(token_rates, provider_data):
+    # A single default-tier Gemini result must not turn a batch's combined cost
+    # into None, since combine() only sums when every candidate cost is present.
+    from dataclasses import replace
+
+    from dspy.clients.call_result import CallResult, combine
+
+    base = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40)
+    gemini = CallResult.native(replace(base, provider_data=provider_data))
+    gemini.cost, gemini.cost_details = estimate_cost(gemini.responses[0], provider="gemini", requested_model=base.model)
+    openai = answer("gpt-4o", input_tokens=1, output_tokens=1)
+    openai_result = CallResult.native(openai)
+    openai_result.cost, openai_result.cost_details = estimate_cost(
+        openai, provider="openai-chat", requested_model="gpt-4o"
+    )
+    combined = combine([gemini, openai_result], model_type="chat")
+    assert combined.cost is not None
+    assert combined.cost == pytest.approx(gemini.cost + openai_result.cost)
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 @pytest.mark.parametrize("inputs", [200000, 200001])
 def test_long_context_and_priority_rates(monkeypatch, provider, inputs):
@@ -367,6 +418,51 @@ async def test_canonical_usage_and_cost_through_provider_wire(monkeypatch, provi
     assert len(transport.requests) == 1
     assert lm.history[-1]["usage"] == {}
     assert lm.history[-1]["cost"] == cold["cost"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("tier", ["unspecified", "standard", None])
+async def test_gemini_serviced_default_tier_estimates_cost_through_wire(monkeypatch, asynchronous, tier):
+    # A native Gemini response that echoes the served tier as "unspecified"
+    # (Google's documented default-tier enum value, equivalent to "standard")
+    # must be priced identically to omitting the field, end-to-end through the
+    # public dspy.LM API. Regression for the dropped-cost bug where
+    # "unspecified" was rejected as "unrecognised service-tier pricing".
+    from tests.clients.test_lm_engine_execution import DualResponse, native_transport
+
+    monkeypatch.setattr(
+        metadata,
+        "_data",
+        {"gemini/test": {"input_cost_per_token": 2e-6, "output_cost_per_token": 7e-6}},
+    )
+    usage_metadata = {
+        "promptTokenCount": 100,
+        "candidatesTokenCount": 30,
+        "thoughtsTokenCount": 10,
+        "toolUsePromptTokenCount": 5,
+        "totalTokenCount": 145,
+    }
+    if tier is not None:
+        usage_metadata["serviceTier"] = tier
+    body = {
+        "modelVersion": "test",
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": usage_metadata,
+    }
+    transport = native_transport(monkeypatch, [DualResponse(status=200, body=json.dumps(body).encode())])
+    lm = dspy.LM("gemini/test", engine="lm15", model_type="chat", api_key="fake", cache=True)
+    assert (await lm.acall("default tier") if asynchronous else lm("default tier")) == ["ok"]
+    cold = lm.history[-1]
+    assert cold["response"].provider_data["usageMetadata"].get("serviceTier") == tier
+    assert cold["cost_details"]["kind"] == "estimate"
+    # 105 canonical input tokens * 2e-6 + 40 canonical output tokens * 7e-6.
+    assert cold["cost"] == pytest.approx(105 * 2e-6 + 40 * 7e-6)
+    # Cache hit preserves the same cost and runs no further request.
+    assert (await lm.acall("default tier") if asynchronous else lm("default tier")) == ["ok"]
+    assert len(transport.requests) == 1
+    assert lm.history[-1]["cost"] == cold["cost"]
+    assert lm.history[-1]["usage"] == {}
 
 
 def test_pre_canonical_usage_cache_record_is_a_miss(monkeypatch):

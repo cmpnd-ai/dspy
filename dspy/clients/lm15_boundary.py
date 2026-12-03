@@ -260,13 +260,25 @@ def response_value(response, model_type: str, request: Request):
     citations = []
     for choice in body.get("choices", []):
         fields = (choice.get("message") or {}).get("provider_specific_fields") or {}
-        for group in fields.get("citations") or []:
+        # Tolerate the citation shapes proxies/passthroughs emit: a list of
+        # citation dicts (or list-of-lists), a bare URL string, or a single
+        # citation dict not wrapped in a list. A conversion failure here must
+        # never discard a completed LM response or its usage/cost.
+        raw_citations = fields.get("citations")
+        if isinstance(raw_citations, (str, dict)):
+            raw_citations = [raw_citations]
+        for group in raw_citations or []:
             for citation in group if isinstance(group, list) else [group]:
-                citations.append(CitationPart(
-                    text=citation.get("cited_text") or citation.get("text") or citation.get("supported_text"),
-                    title=citation.get("document_title") or citation.get("title"),
-                    url=citation.get("url"),
-                ))
+                if isinstance(citation, str) and citation:
+                    citation = {"url": citation}
+                if not isinstance(citation, dict):
+                    continue
+                text = citation.get("cited_text") or citation.get("text") or citation.get("supported_text") or None
+                title = citation.get("document_title") or citation.get("title") or None
+                url = citation.get("url") or None
+                if text is None and title is None and url is None:
+                    continue
+                citations.append(CitationPart(text=text, title=title, url=url))
     if citations:
         parsed = replace(parsed, message=replace(parsed.message, parts=(*parsed.message.parts, *citations)))
     return repair_tool_arguments(parsed)

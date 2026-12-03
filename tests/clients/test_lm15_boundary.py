@@ -3,7 +3,17 @@
 import pytest
 
 from dspy.clients.lm15_boundary import request_kwargs, response_value
-from dspy.lm15 import AudioPart, Config, DocumentPart, ImagePart, Message, Request, TextPart, UnsupportedFeatureError
+from dspy.lm15 import (
+    AudioPart,
+    CitationPart,
+    Config,
+    DocumentPart,
+    ImagePart,
+    Message,
+    Request,
+    TextPart,
+    UnsupportedFeatureError,
+)
 
 
 @pytest.mark.parametrize("count", [0, 5])
@@ -75,3 +85,66 @@ def test_text_completion_export_does_not_discard_media(part, mixed):
     request = Request(model="openai/test", messages=(Message.user(parts),))
     with pytest.raises(UnsupportedFeatureError):
         request_kwargs(request, "text")
+
+
+def _citation_body(citations):
+    request = Request(model="openai/test", messages=(Message.user("hello"),))
+    body = {
+        "id": "resp-1",
+        "model": "openai/test",
+        "choices": [{
+            "message": {"role": "assistant", "content": "An answer",
+                        "provider_specific_fields": {"citations": citations}},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+    }
+    return body, request
+
+
+# Regression: provider_specific_fields["citations"] payloads with non-dict items or
+# unrecognized keys used to raise AttributeError/ValueError from response_value(),
+# discarding the completed response and its usage/cost. Each shape must round-trip to
+# a usable response (text + usage intact) with only the parseable citations extracted.
+@pytest.mark.parametrize("citations,expected", [
+    # Happy paths: recognized key spellings and nested (Anthropic-style) groups.
+    ([{"cited_text": "t", "title": "d"}], [("t", "d", None)]),
+    ([[{"cited_text": "t"}]], [("t", None, None)]),
+    # URL strings are coerced to URL-only parts rather than crashing on .get.
+    (["https://a.test", "https://b.test"], [(None, None, "https://a.test"), (None, None, "https://b.test")]),
+    # A bare citation dict not wrapped in a list is iterated as a single group.
+    ({"url": "https://a.test", "title": "Doc"}, [(None, "Doc", "https://a.test")]),
+    # Empty/unrecognized shapes: skipped without raising and without a citation.
+    (None, []),
+    ([{"snippet": "unrecognized key"}], []),
+    ([{}], []),
+    # Non-string field values (e.g. a numeric title) and unsupported top-level
+    # containers (e.g. ``citations=true``) are skipped rather than crashing the
+    # whole response with a TypeError from CitationPart or the for-loop.
+    ([{"title": 2026}], []),
+    (True, []),
+])
+def test_response_value_tolerates_unexpected_citation_shapes(citations, expected):
+    body, request = _citation_body(citations)
+    response = response_value(body, "chat", request)
+    assert response.text == "An answer"
+    assert response.usage.total_tokens == 8
+    assert [(c.text, c.title, c.url) for c in response.citations] == expected
+    assert all(isinstance(c, CitationPart) for c in response.citations)
+
+
+def test_engine_response_keeps_usage_when_citations_are_malformed():
+    # The LiteLLM engine _response salvage path targets ProviderError; an
+    # AttributeError/ValueError from citation parsing used to escape it and
+    # surface as LMUnexpectedError, erasing the bill. Citation shapes that once
+    # crashed must now round-trip to a usable response with usage intact.
+    from dspy.clients.engines.litellm_engine import LiteLLMEngine
+
+    body, request = _citation_body(["https://a.test", "https://b.test"])
+    engine = LiteLLMEngine(model_type="chat")
+    response = engine._response(body, request)
+    assert response.text == "An answer"
+    assert response.usage.total_tokens == 8
+    assert [(c.text, c.title, c.url) for c in response.citations] == [
+        (None, None, "https://a.test"), (None, None, "https://b.test"),
+    ]

@@ -114,6 +114,92 @@ async def test_string_prompt_is_one_user_message_with_lm_defaults(asynchronous):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "lm_default,expected",
+    [({"n": None}, 1), ({"n": 0}, 1), ({"n": None, "num_generations": 2}, 2), ({"num_generations": 2}, 2)],
+)
+async def test_falsy_default_n_is_treated_as_unset_on_both_paths(asynchronous, lm_default, expected):
+    """A falsy ``n`` (``None``/``0``) in ``lm.kwargs`` means "unset" on every entry point.
+
+    The adapter/Predict path resolves the candidate count with the same truthiness
+    semantics as the direct string-prompt path, so identical ``lm.kwargs`` produce the
+    same number of candidates regardless of how the LM is invoked. A present ``None``
+    does not mask a co-present legacy ``num_generations`` alias.
+    """
+    answers = [f'{{"answer":"{i}"}}' for i in range(expected)]
+    lm = recording_lm(answers, **lm_default)
+    predictor = dspy.Predict("question -> answer")
+
+    async def predict():
+        if asynchronous:
+            return await predictor.acall(question="hi", lm=lm)
+        return predictor(question="hi", lm=lm)
+
+    with dspy.context(adapter=dspy.JSONAdapter()):
+        result = await predict()
+    assert len(lm.engine.requests) == expected
+    assert result.completions.answer == [str(i) for i in range(expected)]
+
+    # The direct string-prompt path agrees with the adapter/Predict path.
+    direct_lm = recording_lm([f"out{i}" for i in range(expected)], **lm_default)
+    if asynchronous:
+        await direct_lm.acall("hi")
+    else:
+        direct_lm("hi")
+    assert len(direct_lm.engine.requests) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("as_config", [False, True])
+async def test_call_level_num_generations_raises_temperature_like_n(asynchronous, as_config):
+    """The diversity temperature clamp honors the legacy ``num_generations`` alias.
+
+    Whether ``num_generations`` arrives as a Predict default (``self.config``) or a
+    per-call ``config`` override, the clamp sees it just as it sees ``n``, so multiple
+    candidates are never produced with an unset provider-default temperature.
+    """
+    lm = recording_lm(['{"answer":"a"}', '{"answer":"b"}'], temperature=0.0)
+    predictor = (
+        dspy.Predict("question -> answer", num_generations=2) if as_config else dspy.Predict("question -> answer")
+    )
+    options = {} if as_config else {"config": {"num_generations": 2}}
+
+    async def predict():
+        if asynchronous:
+            return await predictor.acall(question="hi", lm=lm, **options)
+        return predictor(question="hi", lm=lm, **options)
+
+    with dspy.context(adapter=dspy.JSONAdapter()):
+        await predict()
+    assert len(lm.engine.requests) == 2
+    assert [r.config.temperature for r in lm.engine.requests] == [0.7, 0.7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_explicit_falsy_n_at_call_time_still_raises(asynchronous):
+    """A falsy ``n`` passed at call time (not stored in ``lm.kwargs``) is presence-based.
+
+    Both the adapter path (``lm_kwargs.get``) and the string path (``options.pop``)
+    treat a present-but-falsy call-time ``n`` as an invalid value, so the two paths stay
+    consistent: only falsy *defaults* in ``lm.kwargs`` mean "unset".
+    """
+    lm = recording_lm(['{"answer":"a"}'])
+    predictor = dspy.Predict("question -> answer")
+
+    async def predict():
+        if asynchronous:
+            return await predictor.acall(question="hi", lm=lm, config={"n": 0})
+        predictor(question="hi", lm=lm, config={"n": 0})
+
+    with dspy.context(adapter=dspy.JSONAdapter()):
+        with pytest.raises(ValueError, match="n must be a positive integer"):
+            await predict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("seed", [None, 0, 41])
 async def test_string_prompt_accepts_generation_overrides_and_candidates(asynchronous, seed):
     lm = recording_lm(["a", "b"], temperature=0.0, seed=seed, cache=True)

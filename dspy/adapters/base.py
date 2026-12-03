@@ -611,9 +611,11 @@ def _candidate_calls(lm: BaseLM, lm_kwargs: dict[str, Any], request: Request) ->
     """
     from dspy.clients.requests import CLIENT_KEYS
 
-    n = lm_kwargs.get("n", lm_kwargs.get("num_generations"))
+    n = lm_kwargs.get("n")
     if n is None:
-        n = lm.kwargs.get("n", lm.kwargs.get("num_generations", 1))
+        n = lm_kwargs.get("num_generations")
+    if n is None:
+        n = lm.kwargs.get("n") or lm.kwargs.get("num_generations") or 1
     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
         raise ValueError("n must be a positive integer")
 

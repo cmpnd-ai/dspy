@@ -178,7 +178,13 @@ class Predict(Module, Parameter):
         # If temperature is unset or <=0.15, and n > 1, set temperature to 0.7 to keep randomness.
         defaults = lm.kwargs
         temperature = config.get("temperature") or defaults.get("temperature")
-        num_generations = config.get("n") or defaults.get("n") or defaults.get("num_generations") or 1
+        num_generations = (
+            config.get("n")
+            or config.get("num_generations")
+            or defaults.get("n")
+            or defaults.get("num_generations")
+            or 1
+        )
 
         if (temperature is None or temperature <= 0.15) and num_generations > 1:
             config["temperature"] = 0.7

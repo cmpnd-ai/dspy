@@ -1,5 +1,6 @@
 import json
 import logging
+from collections import OrderedDict, defaultdict
 from typing import Any, get_origin
 
 import json_repair
@@ -27,6 +28,30 @@ from dspy.utils.exceptions import AdapterParseError
 logger = logging.getLogger(__name__)
 
 
+def _is_open_ended_mapping(annotation: Any) -> bool:
+    """
+    Whether an annotation denotes an open-ended mapping type whose keys/values cannot
+    be enumerated (e.g. ``dict``, ``dict[str, Any]``, ``OrderedDict``, ``defaultdict[...]``).
+
+    Structured Outputs require every object property to be declared explicitly, so such
+    fields are incompatible. ``TypedDict`` is intentionally *not* treated as open-ended:
+    it subclasses ``dict`` but declares explicit properties (pydantic produces a strict
+    schema for it), so it is supported by Structured Outputs.
+
+    Note: ``get_origin(...)`` is ``None`` for the bare builtins ``dict`` and ``OrderedDict``
+    (as well as for ``TypedDict`` subclasses), so the bare builtins must be matched
+    directly via an identity check.
+    """
+    # Parameterized generic mappings (typing.Dict[...], dict[...], OrderedDict[...], defaultdict[...]).
+    if get_origin(annotation) in (dict, OrderedDict, defaultdict):
+        return True
+    # Bare builtin mappings (no origin): dict, OrderedDict, defaultdict.
+    # TypedDicts are excluded because they are not these builtins themselves.
+    if annotation is dict or annotation is OrderedDict or annotation is defaultdict:
+        return True
+    return False
+
+
 def _has_open_ended_mapping(signature: SignatureMeta) -> bool:
     """
     Check whether any output field in the signature has an open-ended mapping type,
@@ -34,8 +59,7 @@ def _has_open_ended_mapping(signature: SignatureMeta) -> bool:
     are incompatible.
     """
     for field in signature.output_fields.values():
-        annotation = field.annotation
-        if get_origin(annotation) is dict:
+        if _is_open_ended_mapping(field.annotation):
             return True
     return False
 
@@ -213,7 +237,7 @@ def _get_structured_outputs_response_format(
     # Although we've already performed an early check, we keep this here as a final guard.
     for name, field in signature.output_fields.items():
         annotation = field.annotation
-        if get_origin(annotation) is dict:
+        if _is_open_ended_mapping(annotation):
             raise ValueError(
                 f"Field '{name}' has an open-ended mapping type which is not supported by Structured Outputs."
             )

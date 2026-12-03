@@ -1,11 +1,19 @@
 import enum
-from typing import Literal
+import typing
+from collections import OrderedDict, defaultdict
+from typing import Any, Literal
 from unittest import mock
 
 import pydantic
 import pytest
+from typing_extensions import TypedDict
 
 import dspy
+from dspy.adapters.json_adapter import (
+    _get_structured_outputs_response_format,
+    _has_open_ended_mapping,
+    _is_open_ended_mapping,
+)
 from dspy.clients.lm15_boundary import request_kwargs
 from dspy.lm15 import ImagePart, Usage
 from dspy.primitives.repl_types import REPLEntry
@@ -1783,3 +1791,100 @@ def test_missing_optional_output_fields_fall_back_to_defaults():
 
     with pytest.raises(AdapterParseError):
         adapter.parse(OptionalOutputSignature, '{"note": "present"}')
+
+
+@pytest.mark.parametrize(
+    "annotation, expected",
+    [
+        # Bare builtin mappings: get_origin(...) is None, so before the fix these slipped through.
+        (dict, True),
+        (OrderedDict, True),
+        (defaultdict, True),
+        # Parameterized generic mappings already matched via get_origin.
+        (dict[str, Any], True),
+        (dict[str, int], True),
+        (typing.Dict, True),  # noqa: UP006 - intentionally exercises the deprecated typing alias
+        (typing.Dict[str, Any], True),  # noqa: UP006 - intentionally exercises the deprecated typing alias
+        (OrderedDict[str, int], True),
+        (defaultdict[str, int], True),
+        # TypedDict declares explicit properties and must NOT be treated as open-ended.
+        (TypedDict("Address", {"city": str}), False),
+        # Non-mapping types are unaffected.
+        (str, False),
+        (int, False),
+        (list, False),
+        (list[str], False),
+    ],
+)
+def test_is_open_ended_mapping_recognizes_bare_and_parameterized_mappings(annotation, expected):
+    assert _is_open_ended_mapping(annotation) is expected
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        dict,  # the reported bug: bare builtin `dict`
+        dict[str, Any],
+        typing.Dict[str, Any],  # noqa: UP006 - intentionally exercises the deprecated typing alias
+        OrderedDict,
+        OrderedDict[str, int],
+        defaultdict[str, int],
+    ],
+)
+def test_get_structured_outputs_response_format_rejects_open_ended_mapping(annotation):
+    class Sig(dspy.Signature):
+        q: str = dspy.InputField()
+        meta: annotation = dspy.OutputField()
+
+    assert _has_open_ended_mapping(Sig) is True
+    with pytest.raises(ValueError, match="open-ended mapping type"):
+        _get_structured_outputs_response_format(Sig)
+
+
+def test_typed_dict_output_field_is_not_open_ended_and_keeps_strict_schema():
+    class Address(TypedDict):
+        city: str
+
+    class Order(TypedDict):
+        order_id: int
+        address: Address
+
+    class Sig(dspy.Signature):
+        q: str = dspy.InputField()
+        answer: str = dspy.OutputField()
+        order: Order = dspy.OutputField()
+
+    # TypedDict is a dict subclass but declares explicit properties, so it must
+    # remain eligible for strict Structured Outputs.
+    assert _has_open_ended_mapping(Sig) is False
+    schema = _get_structured_outputs_response_format(Sig).model_json_schema()
+    order_def = schema["$defs"][schema["properties"]["order"]["$ref"].split("/")[-1]]
+    assert list(order_def["properties"]) == ["order_id", "address"]
+    assert order_def["additionalProperties"] is False
+    assert order_def["required"] == ["order_id", "address"]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        dict,  # the reported bug: bare builtin `dict` was silently dropped to {}
+        OrderedDict,
+        dict[str, Any],
+        defaultdict[str, int],
+    ],
+)
+def test_open_ended_mapping_output_field_falls_back_to_json_object(annotation):
+    """A structured-outputs-capable LM must fall back to json_object for open-ended
+    mappings so the model can emit real key/value pairs instead of being locked to {}."""
+
+    class Sig(dspy.Signature):
+        q: str = dspy.InputField()
+        meta: annotation = dspy.OutputField()
+
+    lm = recording_lm(['{"meta": {"a": 1, "b": 2}}'], model="openai/gpt-4o")
+    dspy.configure(lm=lm, adapter=dspy.JSONAdapter())
+    result = dspy.Predict(Sig)(q="hi")
+
+    assert result.toDict() == {"meta": {"a": 1, "b": 2}}
+    call_kwargs = request_kwargs(lm.engine.requests[0], "chat")
+    assert call_kwargs["response_format"] == {"type": "json_object"}

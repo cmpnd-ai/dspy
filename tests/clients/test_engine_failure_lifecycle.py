@@ -449,6 +449,47 @@ def test_unexpected_field_parser_errors_are_not_labelled_as_model_output_errors(
         adapter.parse(dspy.Signature("question -> answer"), text)
 
 
+@pytest.mark.parametrize("adapter,module,text", [
+    (dspy.ChatAdapter(), "dspy.adapters.chat_adapter", '[[ ## answer ## ]]\n{"value": 1}'),
+    (dspy.JSONAdapter(), "dspy.adapters.json_adapter", '{"answer":{"value":1}}'),
+    (dspy.XMLAdapter(), "dspy.adapters.xml_adapter", '<answer>{"value":1}</answer>'),
+])
+def test_recursion_error_from_parse_value_is_labelled_as_adapter_parse_error(adapter, module, text, monkeypatch):
+    # RecursionError is raised by json_repair on deeply nested LM-crafted output (a degenerate
+    # repetition loop). That is invalid model output, not a programming bug, so every adapter must
+    # wrap it as AdapterParseError so the JSONAdapter fallback / ReAct feedback / bootstrap
+    # bad-demo skipping can recover. Contrast with the RuntimeError test above, which must propagate.
+    def fail(*args):
+        raise RecursionError("maximum recursion depth exceeded while decoding")
+
+    monkeypatch.setattr(module + ".parse_value", fail)
+    with pytest.raises(dspy.AdapterParseError) as exc:
+        adapter.parse(dspy.Signature("question -> answer"), text)
+    assert "maximum recursion depth exceeded while decoding" in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_recursion_error_lm_output_triggers_json_adapter_fallback(asynchronous):
+    # End-to-end: the deeply nested brackets that used to escape ChatAdapter as a raw RecursionError
+    # must now be wrapped as AdapterParseError, driving the one-shot JSONAdapter fallback so a fresh,
+    # well-formed second response recovers the program call instead of crashing it.
+    from tests.test_utils.engines import recording_lm
+
+    class Sig(dspy.Signature):
+        question: str = dspy.InputField()
+        out: dict = dspy.OutputField()
+
+    bad_completion = "[[ ## out ## ]]\n" + "[" * 4000 + "\n\n[[ ## completed ## ]]"
+    lm = recording_lm([bad_completion, '{"out": {"x": 1}}'])
+    adapter = dspy.ChatAdapter()
+    args = (lm, {}, Sig, [], {"question": "hi"})
+
+    result = await invoke(adapter, asynchronous, *args)
+    assert result == [{"out": {"x": 1}}]
+    assert len(lm.engine.requests) == 2  # bad ChatAdapter response + good JSONAdapter fallback response
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_usage_reporting_failure_does_not_replace_primary_error(asynchronous):

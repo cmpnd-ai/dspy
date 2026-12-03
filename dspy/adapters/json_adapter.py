@@ -151,7 +151,7 @@ class JSONAdapter(ChatAdapter):
             if k in signature.output_fields:
                 try:
                     fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     raise AdapterParseError(
                         adapter_name=type(self).__name__, signature=signature, lm_response=completion,
                         message=f"Failed to parse field {k}: {exc}", parsed_result=fields,

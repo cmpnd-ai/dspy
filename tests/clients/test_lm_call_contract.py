@@ -178,6 +178,30 @@ async def test_call_level_num_generations_raises_temperature_like_n(asynchronous
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
+async def test_call_level_num_generations_used_when_default_n_is_none(asynchronous):
+    """Candidate count and temperature clamp agree on a merged ``n``/``num_generations`` config.
+
+    With a falsy default ``n`` (``None``) on the Predict module and a per-call
+    ``config={"num_generations": 2}`` override, both the diversity temperature clamp
+    and ``_candidate_calls`` resolve the count to 2 — producing two candidates at the
+    raised 0.7 temperature rather than a single answer at 0.7.
+    """
+    lm = recording_lm(['{"answer":"a"}', '{"answer":"b"}'], temperature=0.0)
+    predictor = dspy.Predict("question -> answer", n=None)
+
+    async def predict():
+        if asynchronous:
+            return await predictor.acall(question="hi", lm=lm, config={"num_generations": 2})
+        return predictor(question="hi", lm=lm, config={"num_generations": 2})
+
+    with dspy.context(adapter=dspy.JSONAdapter()):
+        await predict()
+    assert len(lm.engine.requests) == 2
+    assert [r.config.temperature for r in lm.engine.requests] == [0.7, 0.7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_explicit_falsy_n_at_call_time_still_raises(asynchronous):
     """A falsy ``n`` passed at call time (not stored in ``lm.kwargs``) is presence-based.
 

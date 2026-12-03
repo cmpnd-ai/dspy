@@ -1363,7 +1363,7 @@ def test_tool_returning_unserializable_pydantic_model_raises_execution_error(con
     sandbox = configure_pooled_interpreter(tools={"get_value": get_value})
     with pytest.raises(
         CodeExecutionError,
-        match="CodeInterpreterError.*Unable to serialize _UnserializableModel as JSON",
+        match=r"CodeInterpreterError.*Unable to serialize _UnserializableModel as JSON",
     ):
         sandbox.execute("get_value()")
 
@@ -1822,6 +1822,88 @@ def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
         json.dumps({"jsonrpc": "2.0", "result": {"output": "ok\n"}, "id": request_id}),
     ])
     assert interpreter.execute("print('ok')") == "ok\n"
+
+
+@pytest.mark.parametrize("noise", ["", "   \t  ", "pyodide: loading micropip"])
+def test_non_json_stdout_noise_is_skipped_during_execution(monkeypatch, noise):
+    """A non-JSON line on Deno's stdout -- including a blank or whitespace-only
+    line -- is skipped like other out-of-band noise, not treated as process
+    death. Regression for the blank-line-only bug where ``.strip()`` made a
+    whitespace-only line indistinguishable from EOF."""
+    request_id = "a" * 32
+    monkeypatch.setattr(python_interpreter.secrets, "token_hex", lambda _: request_id)
+    response = json.dumps({"jsonrpc": "2.0", "result": {"output": "ok\n"}, "id": request_id})
+
+    class FakeDeno:
+        def __init__(self, lines):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("".join(line + "\n" for line in lines))
+            self.stderr = io.StringIO()
+
+        def poll(self):
+            return None
+
+    interpreter = PythonInterpreter()
+    interpreter.deno_process = FakeDeno([noise, response])
+    assert interpreter.execute("print('ok')") == "ok\n"
+    assert not interpreter._session_ended
+
+
+def test_stdout_eof_with_live_process_is_terminal():
+    """A genuine EOF (``readline()`` returns ``""``) from a still-running process is a
+    protocol failure, not a skip: it raises ``No response`` and ends the session."""
+    interpreter = PythonInterpreter()
+
+    class FakeDeno:
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO()
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    interpreter.deno_process = FakeDeno()
+    with pytest.raises(CodeInterpreterError, match="No response during health check"):
+        interpreter._read_response_line("during health check")
+    assert interpreter._session_ended
+
+
+def test_stdout_eof_with_dead_process_reports_exit():
+    """EOF from an exited process reports the exit code and ends the session -- the
+    blank-line fix must not mask real process death or delay it past ``_MAX_SKIP_LINES``."""
+
+    class FakeDeno:
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("boom")
+
+        def poll(self):
+            return 42
+
+    interpreter = PythonInterpreter()
+    interpreter.deno_process = FakeDeno()
+    with pytest.raises(CodeInterpreterError, match=r"Deno exited \(code 42\).*boom"):
+        interpreter._read_response_line("during health check")
+    assert interpreter._session_ended
+
+
+def test_blank_raw_stdout_line_does_not_end_session(pooled_interpreter):
+    """A whitespace-only line on Deno's raw stdout (e.g. code writing to
+    ``sys.__stdout__``) must be skipped, not treated as process death -- the
+    session survives with its state intact."""
+    interpreter = pooled_interpreter
+    assert interpreter.execute("print('still alive')") == "still alive\n"
+    # Emits one whitespace-only raw line to the boot stdout mid-execution.
+    interpreter.execute('import sys\nprint(" ", file=sys.__stdout__)')
+    assert interpreter.execute("print('still alive')") == "still alive\n"
 
 
 def test_base_exceptions_do_not_desync_interpreter():

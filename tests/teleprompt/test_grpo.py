@@ -224,6 +224,4 @@ if __name__ == "__main__":
     test_grpo_dataset_shuffler()
     test_grpo_dataset_shuffler_with_num_ex_per_step_less_dataset()
     test_grpo_dataset_shuffler_with_num_ex_per_step_greater_dataset()
-    test_grpo_zero_format_reward_end_to_end()
-    test_grpo_successful_prediction_reward_not_overwritten()
     print("All tests passed!")

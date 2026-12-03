@@ -490,6 +490,17 @@ async def test_recursion_error_lm_output_triggers_json_adapter_fallback(asynchro
     assert len(lm.engine.requests) == 2  # bad ChatAdapter response + good JSONAdapter fallback response
 
 
+def test_recursion_error_from_deep_json_is_labelled_as_adapter_parse_error():
+    # Deeply nested brackets produced by a degenerate LM repetition loop make json_repair.loads
+    # raise RecursionError on 3.10/3.11 and ValueError on 3.12+ (its own recursion-depth guard).
+    # Either way this must surface as AdapterParseError, not escape raw, so callers that recover
+    # from AdapterParseError (JSONAdapter fallback, ReAct feedback, bootstrap bad-demo skipping)
+    # still work. The handler above wraps parse_value; this covers the top-level json_repair.loads.
+    adapter = dspy.JSONAdapter()
+    with pytest.raises(dspy.AdapterParseError):
+        adapter.parse(dspy.Signature("question -> answer"), "[" * 4000)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_usage_reporting_failure_does_not_replace_primary_error(asynchronous):

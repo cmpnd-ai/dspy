@@ -267,7 +267,11 @@ def response_value(response, model_type: str, request: Request):
         raw_citations = fields.get("citations")
         if isinstance(raw_citations, (str, dict)):
             raw_citations = [raw_citations]
-        for group in raw_citations or []:
+        if not isinstance(raw_citations, list):
+            # Unsupported containers (e.g. ``citations=true``) are skipped; a
+            # conversion failure here must never discard a completed response.
+            raw_citations = []
+        for group in raw_citations:
             for citation in group if isinstance(group, list) else [group]:
                 if isinstance(citation, str) and citation:
                     citation = {"url": citation}
@@ -276,6 +280,11 @@ def response_value(response, model_type: str, request: Request):
                 text = citation.get("cited_text") or citation.get("text") or citation.get("supported_text") or None
                 title = citation.get("document_title") or citation.get("title") or None
                 url = citation.get("url") or None
+                # CitationPart requires str fields; skip non-string values
+                # (e.g. a numeric ``{"title": 2026}``) rather than crash.
+                text = text if isinstance(text, str) else None
+                title = title if isinstance(title, str) else None
+                url = url if isinstance(url, str) else None
                 if text is None and title is None and url is None:
                     continue
                 citations.append(CitationPart(text=text, title=title, url=url))

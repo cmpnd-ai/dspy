@@ -118,6 +118,11 @@ def _citation_body(citations):
     (None, []),
     ([{"snippet": "unrecognized key"}], []),
     ([{}], []),
+    # Non-string field values (e.g. a numeric title) and unsupported top-level
+    # containers (e.g. ``citations=true``) are skipped rather than crashing the
+    # whole response with a TypeError from CitationPart or the for-loop.
+    ([{"title": 2026}], []),
+    (True, []),
 ])
 def test_response_value_tolerates_unexpected_citation_shapes(citations, expected):
     body, request = _citation_body(citations)

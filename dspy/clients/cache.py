@@ -2,6 +2,7 @@ import copy
 import inspect
 import logging
 import os
+import pickle
 import threading
 from functools import wraps
 from hashlib import sha256
@@ -133,7 +134,11 @@ class Cache:
 
             try:
                 response = self.disk_cache.get(key)
-            except DeserializationError:
+            except (DeserializationError, pickle.PickleError):
+                # Unreadable entries (e.g. restricted-mode NumPy arrays read by the
+                # unrestricted stock Disk, or corrupt pickle) degrade to a miss:
+                # log, delete, and recompute. Mirrors the restricted-mode path and
+                # the reverse direction (unrestricted-write -> restricted-read).
                 logger.debug("Failed to deserialize disk cache entry %s", key)
                 self.disk_cache.delete(key)
                 return None

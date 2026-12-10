@@ -104,10 +104,12 @@ class LocalProvider(Provider):
         # Wait until the server is ready (or times out)
         base_url = f"http://localhost:{port}"
         try:
-            wait_for_server(base_url, timeout=timeout)
-        except TimeoutError:
-            # If the server doesn't come up, we might want to kill it:
-            process.kill()
+            wait_for_server(base_url, timeout=timeout, process=process)
+        except (TimeoutError, RuntimeError):
+            # If the server doesn't come up (or already crashed), clean up:
+            # only kill the process if it is still running.
+            if process.poll() is None:
+                process.kill()
             raise
 
         # Once server is ready, we tell the thread to stop printing further lines.
@@ -332,31 +334,42 @@ def get_free_port() -> int:
         return s.getsockname()[1]
 
 
-def wait_for_server(base_url: str, timeout: int | None = None) -> None:
+def wait_for_server(
+    base_url: str,
+    timeout: int | None = None,
+    process: subprocess.Popen | None = None,
+) -> None:
     """
     Wait for the server to be ready by polling the /v1/models endpoint.
 
     Args:
         base_url: The base URL of the server (e.g. http://localhost:1234)
         timeout: Maximum time to wait in seconds. None means wait forever.
+        process: An optional ``subprocess.Popen`` object for the server process. If
+            provided and the process exits before the server is ready, a
+            ``RuntimeError`` is raised immediately instead of waiting out the timeout.
     """
     start_time = time.time()
+    per_request_timeout = 5
     while True:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"Server process exited with code {process.returncode}")
         try:
             response = requests.get(
                 f"{base_url}/v1/models",
                 headers={"Authorization": "Bearer None"},
+                timeout=per_request_timeout,
             )
             if response.status_code == 200:
                 # A small extra sleep to ensure server is fully up.
                 time.sleep(5)
                 break
-
-            if timeout and (time.time() - start_time) > timeout:
-                raise TimeoutError("Server did not become ready within timeout period")
         except requests.exceptions.RequestException:
-            # Server not up yet, wait and retry
-            time.sleep(1)
+            # Server not up yet; fall through to the elapsed-time check below.
+            pass
+        if timeout is not None and (time.time() - start_time) > timeout:
+            raise TimeoutError("Server did not become ready within timeout period")
+        time.sleep(1)
 
 
 def encode_sft_example(example, tokenizer, max_seq_length):

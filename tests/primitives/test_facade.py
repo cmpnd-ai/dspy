@@ -8,6 +8,7 @@ import enum
 import inspect
 import json
 import math
+import queue
 import sys
 import threading
 import time
@@ -697,24 +698,40 @@ def test_closing_a_running_nested_interpreter_resets_state_even_if_shutdown_fail
 
 
 def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_resume_caller():
-    # A caller parked in _next on _events (here a resume whose reply the worker is still running) owns _events:
-    # close must kill the worker and let that caller drain the single terminal event, not drain _events itself and
-    # strand the caller. ``_awaiting_reply`` is already down by the time the worker is running, so a drain decision
-    # keyed on it would race the resume caller for the terminal event.
+    # Regression for the resume race this change fixes: once a resume caller has parked in ``_next`` on
+    # ``_events`` (``_caller_waiting`` up) it owns the single terminal event. If the worker is still parked in
+    # ``_parent_call`` on ``_replies.get`` at that moment (``_awaiting_reply`` up), a ``close`` keyed on
+    # ``_awaiting_reply`` would take the drain path and steal that event, stranding the resume caller. We hold the
+    # worker before it consumes the queued reply so both flags are up when ``close`` runs, then assert ``close``
+    # takes the kill-and-abandon path keyed on ``_caller_waiting`` and leaves the terminal event for the caller.
+    # (A ``_awaiting_reply``-keyed ``close`` would hang here: it drains ``_events`` while the parked caller also
+    # waits on it, and the worker -- blocked on the gated ``_replies.get`` -- never posts a terminal event.)
     from dspy.primitives.facade import _NestedInterpreter
+
+    class _GatedReplies:
+        """A replies channel whose ``get`` blocks on a gate so the worker parks before consuming the reply."""
+
+        def __init__(self):
+            self._q = queue.Queue()
+            self._gate = threading.Event()
+
+        def put(self, item):
+            self._q.put(item)
+
+        def get(self):
+            self._gate.wait(30)
+            return self._q.get()
 
     class _PausingThenBlocking:
         """Pauses at a parent call; after resume it blocks like running code until shutdown kills it."""
 
         def __init__(self):
             self.tools: dict = {}
-            self._resumed = threading.Event()
             self._killed = threading.Event()
             self.shutdown_called = False
 
         def execute(self, code, variables=None):
             self.tools["parent_tool"](arg=1)  # pauses; returns once resume answers
-            self._resumed.set()
             self._killed.wait(30)  # then blocks like code that never returns control
             raise CodeInterpreterError("Python worker exited unexpectedly.")
 
@@ -724,6 +741,8 @@ def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_res
 
     interp = _PausingThenBlocking()
     nested = _NestedInterpreter(interp, {}, HostValues())
+    gated = _GatedReplies()
+    nested._replies = gated  # hold the worker at _replies.get until we open the gate
     call = nested.execute(
         "parent_tool()",
         {},
@@ -731,7 +750,7 @@ def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_res
         None,
     )
     assert call["call"]["name"] == "parent_tool"  # worker paused at the parent call
-    assert nested._busy and not nested._caller_waiting  # the execute caller returned; no one owns _events
+    assert nested._busy and nested._awaiting_reply and not nested._caller_waiting  # worker parked on _replies
 
     results = []
 
@@ -740,16 +759,21 @@ def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_res
 
     resume_thread = threading.Thread(target=run_resume, daemon=True)
     resume_thread.start()
-    assert interp._resumed.wait(10)  # worker resumed and is now blocked (a caller owns _events)
-    assert nested._busy and nested._caller_waiting
+    # Wait until the resume caller has set _caller_waiting (and queued its reply) and parked in _next; the worker
+    # is still parked on the gated _replies.get, so _awaiting_reply is up too. This is the window the fix targets.
+    deadline = time.monotonic() + 10
+    while not (nested._caller_waiting and nested._awaiting_reply) and time.monotonic() < deadline:
+        time.sleep(0)
+    assert nested._caller_waiting and nested._awaiting_reply, "the worker never parked before consuming the reply"
 
     started = time.monotonic()
-    nested.close()  # must not hang and must not steal the resume caller's terminal event
+    nested.close()  # must take the caller-waiting (kill-and-abandon) path, not the drain path
     assert time.monotonic() - started < 10
-    assert interp.shutdown_called  # close killed the interpreter directly rather than draining
+    assert interp.shutdown_called  # close killed the interpreter directly rather than draining _events
     assert not nested._busy
 
-    resume_thread.join(10)  # the parked resume caller drains the event close left for it
+    gated._gate.set()  # release the worker so it can consume the reply and finish (close already killed it)
+    resume_thread.join(10)  # the parked resume caller drains the terminal event close left for it
     assert not resume_thread.is_alive()
     assert results and "error" in results[0]
 

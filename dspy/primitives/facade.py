@@ -388,10 +388,15 @@ class _NestedInterpreter:
 
     def _next(self) -> dict:
         kind, value = self._events.get()
-        self._caller_waiting = False  # the caller has its event and no longer owns ``_events``
         if kind == "call":
+            # The caller returns this call to the parent (which answers with resume); it no longer owns _events.
+            self._caller_waiting = False
             return {"call": value}
+        # Terminal event: clear _busy before _caller_waiting so a concurrent close cannot observe the window
+        # where the event is already consumed (busy still up, caller no longer waiting) and try to drain a
+        # terminal event that is no longer there -- that would hang close forever.
         self._busy = False
+        self._caller_waiting = False
         if kind == "error":
             name = type(value).__name__ if isinstance(value, (SyntaxError, CodeExecutionError)) else "CodeInterpreterError"
             return {"error": {"type": name, "message": str(value)}}

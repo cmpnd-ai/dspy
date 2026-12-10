@@ -317,6 +317,9 @@ class _NestedInterpreter:
         self._events: queue.Queue = queue.Queue()
         self._replies: queue.Queue = queue.Queue()
         self._busy = False
+        # Whether the worker is parked in _parent_call on _replies.get(): ``_busy`` alone is also true while the
+        # worker is still actively executing code, which ``close`` must distinguish (see ``close``).
+        self._awaiting_reply = False
 
     def execute(self, code: str, variables: dict, tools: dict[str, dict], output_fields: list | None) -> dict:
         if self._busy:
@@ -343,9 +346,28 @@ class _NestedInterpreter:
 
     def close(self) -> None:
         if self._busy:
-            self._replies.put(_CancelCall)
-            while self._next().get("call"):
+            if self._awaiting_reply:
+                # Paused at a call into the parent: the worker is parked on ``_replies.get()`` and the
+                # execute/resume caller has returned. Cancel the in-flight call so the worker unwinds and
+                # posts a terminal event we alone can drain; loop in case the code catches the cancel and
+                # makes another parent call.
                 self._replies.put(_CancelCall)
+                while self._next().get("call"):
+                    self._replies.put(_CancelCall)
+            else:
+                # Still actively executing code: the worker is blocked inside ``interpreter.execute`` and the
+                # execute caller is parked in ``_next()``. Killing the interpreter process directly unblocks
+                # ``_run``, which posts a terminal event that abandoned caller consumes. We cannot drain
+                # ``_events`` ourselves (the abandoned caller owns it) or join the sole worker (it is still
+                # executing); abandon the worker thread instead. The ``_CancelCall`` drains any call that
+                # raced to park on ``_replies`` before the kill took effect.
+                try:
+                    self.interpreter.shutdown()
+                finally:
+                    self._replies.put(_CancelCall)
+                    self._busy = False
+                    self._thread.shutdown(wait=False)
+                return
         try:
             self._thread.submit(self.interpreter.shutdown).result()
         finally:
@@ -374,8 +396,10 @@ class _NestedInterpreter:
 
         def call(*args: Any, **kwargs: Any) -> Any:
             call = {"name": name, "args": self._values.encode(list(args)), "kwargs": self._values.encode(kwargs)}
+            self._awaiting_reply = True
             self._events.put(("call", call))
             reply = self._replies.get()
+            self._awaiting_reply = False
             if reply is _CancelCall:
                 raise CodeInterpreterError(f"The sandbox that owns {name!r} stopped before answering the call.")
             if "error" in reply:

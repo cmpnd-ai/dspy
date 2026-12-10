@@ -317,6 +317,14 @@ class _NestedInterpreter:
         self._events: queue.Queue = queue.Queue()
         self._replies: queue.Queue = queue.Queue()
         self._busy = False
+        # Whether an execute/resume caller is parked in ``_next`` on ``_events.get()``: while true that caller --
+        # not ``close`` -- owns ``_events`` and must drain its single terminal event, so ``close`` must not race it
+        # (see ``close``). ``_busy`` alone cannot tell this: a resumed run that has not cleared ``_awaiting_reply``
+        # yet has a caller about to park on ``_events`` while the worker's reply flag is still up.
+        self._caller_waiting = False
+        # Whether the worker is parked in ``_parent_call`` on ``_replies.get()`` (an invariant tests assert);
+        # ``_busy`` alone is also true while the worker is still actively executing code.
+        self._awaiting_reply = False
 
     def execute(self, code: str, variables: dict, tools: dict[str, dict], output_fields: list | None) -> dict:
         if self._busy:
@@ -331,6 +339,7 @@ class _NestedInterpreter:
         if hasattr(interpreter, "_tools_registered"):
             interpreter._tools_registered = False  # register the tools anew, as RLM does for its interpreters
         self._busy = True
+        self._caller_waiting = True  # this caller is about to own ``_events`` from ``_next``
         self._thread.submit(contextvars.copy_context().run, self._run, code, variables)
         return self._next()
 
@@ -338,14 +347,34 @@ class _NestedInterpreter:
         # Busy means paused at a call into the parent: execute and resume return only at a call or once it is done.
         if not self._busy:
             raise CodeInterpreterError("This interpreter has no call waiting for a reply.")
+        self._caller_waiting = True  # before the reply, so close sees a caller about to drain ``_events``
         self._replies.put(reply)
         return self._next()
 
     def close(self) -> None:
         if self._busy:
-            self._replies.put(_CancelCall)
-            while self._next().get("call"):
+            if self._caller_waiting:
+                # An execute/resume caller is parked in ``_next`` on ``_events``: the worker is still actively
+                # executing code (or about to, on the reply the caller just queued), so that caller -- not close --
+                # must drain the single terminal event. Killing the interpreter process directly unblocks ``_run``,
+                # which posts that event; the ``_CancelCall`` drains any call that raced to park on ``_replies``
+                # before the kill took effect. We cannot drain ``_events`` ourselves (the parked caller owns it) or
+                # join the sole worker (it is still executing); abandon the worker thread instead.
+                try:
+                    self.interpreter.shutdown()
+                finally:
+                    self._replies.put(_CancelCall)
+                    self._busy = False
+                    self._thread.shutdown(wait=False)
+                return
+            else:
+                # Paused at a call into the parent: the worker is parked on ``_replies.get()`` and the
+                # execute/resume caller has returned. Cancel the in-flight call so the worker unwinds and
+                # posts a terminal event we alone can drain; loop in case the code catches the cancel and
+                # makes another parent call.
                 self._replies.put(_CancelCall)
+                while self._next().get("call"):
+                    self._replies.put(_CancelCall)
         try:
             self._thread.submit(self.interpreter.shutdown).result()
         finally:
@@ -360,8 +389,14 @@ class _NestedInterpreter:
     def _next(self) -> dict:
         kind, value = self._events.get()
         if kind == "call":
+            # The caller returns this call to the parent (which answers with resume); it no longer owns _events.
+            self._caller_waiting = False
             return {"call": value}
+        # Terminal event: clear _busy before _caller_waiting so a concurrent close cannot observe the window
+        # where the event is already consumed (busy still up, caller no longer waiting) and try to drain a
+        # terminal event that is no longer there -- that would hang close forever.
         self._busy = False
+        self._caller_waiting = False
         if kind == "error":
             name = type(value).__name__ if isinstance(value, (SyntaxError, CodeExecutionError)) else "CodeInterpreterError"
             return {"error": {"type": name, "message": str(value)}}
@@ -374,8 +409,10 @@ class _NestedInterpreter:
 
         def call(*args: Any, **kwargs: Any) -> Any:
             call = {"name": name, "args": self._values.encode(list(args)), "kwargs": self._values.encode(kwargs)}
+            self._awaiting_reply = True
             self._events.put(("call", call))
             reply = self._replies.get()
+            self._awaiting_reply = False
             if reply is _CancelCall:
                 raise CodeInterpreterError(f"The sandbox that owns {name!r} stopped before answering the call.")
             if "error" in reply:

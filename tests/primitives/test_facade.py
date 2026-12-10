@@ -8,7 +8,10 @@ import enum
 import inspect
 import json
 import math
+import queue
 import sys
+import threading
+import time
 import types
 import typing
 import uuid
@@ -491,6 +494,288 @@ def test_stand_ins_for_sandbox_functions_take_their_parameter_kinds_by_name():
     with pytest.raises(KeyError) as error:  # not an attribute of a host class, shown back to the sandbox
         nested._parent_call("helper", {"parameters": [{"name": "a", "kind": "__dict__"}]})
     assert str(error.value) == "'__dict__'"
+
+
+def test_closing_a_nested_interpreter_while_it_is_still_running_does_not_hang():
+    # A busy run that is still executing code (not paused at a parent call) must be torn down without hanging on
+    # _events (the abandoned execute caller drains it) or joining the stuck worker thread.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _Blocking:
+        """An interpreter whose execute blocks until shutdown kills it, then raises like a killed process."""
+
+        def __init__(self):
+            self.tools: dict = {}
+            self._killed = threading.Event()
+            self._execute_started = threading.Event()
+            self.shutdown_called = False
+
+        def execute(self, code, variables=None):
+            self._execute_started.set()
+            self._killed.wait(30)  # blocks like code that never returns control
+            raise CodeInterpreterError("Python worker exited unexpectedly.")
+
+        def shutdown(self):
+            self.shutdown_called = True
+            self._killed.set()
+
+    interp = _Blocking()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    results = []
+
+    def run_execute():
+        results.append(nested.execute("while True: pass", {}, {}, None))
+
+    execute_thread = threading.Thread(target=run_execute, daemon=True)
+    execute_thread.start()
+    assert interp._execute_started.wait(10), "the nested execution never started"
+    assert nested._busy and not nested._awaiting_reply  # running, not paused at a call
+
+    started = time.monotonic()
+    nested.close()  # must return, not hang
+    assert time.monotonic() - started < 10
+
+    assert interp.shutdown_called  # killed the interpreter process directly
+    assert not nested._busy  # close reset _busy, so a later shutdown op cannot double-close
+    execute_thread.join(10)  # the abandoned caller is unblocked by the kill and returns an error
+    assert not execute_thread.is_alive()
+    assert results and "error" in results[0]
+
+
+def test_closing_a_nested_interpreter_paused_at_a_parent_call_unwinds_it():
+    # A busy run paused at a call into the parent (the known-good case) must still unwind via _CancelCall.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _Pausing:
+        """An interpreter whose execute calls a parent-sandbox function, then returns."""
+
+        def __init__(self):
+            self.tools: dict = {}
+            self.shutdown_called = False
+
+        def execute(self, code, variables=None):
+            return self.tools["parent_tool"](arg=42)
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    interp = _Pausing()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    call = nested.execute(
+        "parent_tool()",
+        {},
+        {"parent_tool": {"parameters": [{"name": "arg", "kind": "KEYWORD_ONLY", "type": "int"}]}},
+        None,
+    )
+    assert call == {"call": {"name": "parent_tool", "args": [], "kwargs": {"arg": 42}}}
+    assert nested._busy and nested._awaiting_reply  # paused at a call
+
+    started = time.monotonic()
+    nested.close()
+    assert time.monotonic() - started < 10
+
+    assert interp.shutdown_called  # the interpreter was shut down normally
+    assert not nested._busy and not nested._awaiting_reply  # unwound and reset
+
+
+def test_closing_a_nested_interpreter_unwinds_repeated_calls_before_tearing_down():
+    # Code that catches the cancel and makes another parent call must unwind each one before shutdown.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _Retrying:
+        def __init__(self):
+            self.tools: dict = {}
+            self.shutdown_called = False
+
+        def execute(self, code, variables=None):
+            for _ in range(3):
+                try:
+                    self.tools["parent_tool"](arg=1)
+                except CodeInterpreterError:
+                    continue
+                break
+            return "done"
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    interp = _Retrying()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    call = nested.execute(
+        "parent_tool()",
+        {},
+        {"parent_tool": {"parameters": [{"name": "arg", "kind": "KEYWORD_ONLY", "type": "int"}]}},
+        None,
+    )
+    assert call["call"]["name"] == "parent_tool"
+
+    started = time.monotonic()
+    nested.close()
+    assert time.monotonic() - started < 10
+
+    assert interp.shutdown_called
+    assert not nested._busy
+
+
+def test_closing_a_session_with_a_still_running_nested_interpreter_does_not_hang():
+    # SandboxSession.close() drains all nested interpreters; a busy one must not hang it.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _Blocking:
+        def __init__(self):
+            self.tools: dict = {}
+            self._killed = threading.Event()
+            self._execute_started = threading.Event()
+
+        def execute(self, code, variables=None):
+            self._execute_started.set()
+            self._killed.wait(30)  # blocks like code that never returns control
+            raise CodeInterpreterError("Python worker exited unexpectedly.")
+
+        def shutdown(self):
+            self._killed.set()
+
+    session = SandboxSession({})
+    interp = _Blocking()
+    nested = _NestedInterpreter(interp, {}, session._values)
+    session._nested["handle"] = nested
+    results = []
+
+    def run_execute():
+        results.append(nested.execute("while True: pass", {}, {}, None))
+
+    execute_thread = threading.Thread(target=run_execute, daemon=True)
+    execute_thread.start()
+    assert interp._execute_started.wait(10)
+
+    started = time.monotonic()
+    session.close()
+    assert time.monotonic() - started < 10
+    assert not session._nested  # all cleared
+
+    execute_thread.join(10)  # the abandoned caller is unblocked by the kill
+    assert not execute_thread.is_alive()
+    assert results and "error" in results[0]
+
+
+def test_closing_a_running_nested_interpreter_resets_state_even_if_shutdown_fails():
+    # If the interpreter's own shutdown raises, close must still reset _busy and abandon the worker.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _Blocking:
+        def __init__(self):
+            self.tools: dict = {}
+            self._killed = threading.Event()
+            self._execute_started = threading.Event()
+
+        def execute(self, code, variables=None):
+            self._execute_started.set()
+            self._killed.wait(30)
+            raise CodeInterpreterError("Python worker exited unexpectedly.")
+
+        def shutdown(self):
+            self._killed.set()
+            raise RuntimeError("shutdown failed")
+
+    interp = _Blocking()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    results = []
+
+    def run_execute():
+        results.append(nested.execute("while True: pass", {}, {}, None))
+
+    execute_thread = threading.Thread(target=run_execute, daemon=True)
+    execute_thread.start()
+    assert interp._execute_started.wait(10)
+
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        nested.close()
+    assert not nested._busy  # reset in the finally block
+
+    execute_thread.join(10)
+    assert not execute_thread.is_alive()
+    assert results and "error" in results[0]
+
+
+def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_resume_caller():
+    # Regression for the resume race this change fixes: once a resume caller has parked in ``_next`` on
+    # ``_events`` (``_caller_waiting`` up) it owns the single terminal event. If the worker is still parked in
+    # ``_parent_call`` on ``_replies.get`` at that moment (``_awaiting_reply`` up), a ``close`` keyed on
+    # ``_awaiting_reply`` would take the drain path and steal that event, stranding the resume caller. We hold the
+    # worker before it consumes the queued reply so both flags are up when ``close`` runs, then assert ``close``
+    # takes the kill-and-abandon path keyed on ``_caller_waiting`` and leaves the terminal event for the caller.
+    # (A ``_awaiting_reply``-keyed ``close`` would hang here: it drains ``_events`` while the parked caller also
+    # waits on it, and the worker -- blocked on the gated ``_replies.get`` -- never posts a terminal event.)
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _GatedReplies:
+        """A replies channel whose ``get`` blocks on a gate so the worker parks before consuming the reply."""
+
+        def __init__(self):
+            self._q = queue.Queue()
+            self._gate = threading.Event()
+
+        def put(self, item):
+            self._q.put(item)
+
+        def get(self):
+            self._gate.wait(30)
+            return self._q.get()
+
+    class _PausingThenBlocking:
+        """Pauses at a parent call; after resume it blocks like running code until shutdown kills it."""
+
+        def __init__(self):
+            self.tools: dict = {}
+            self._killed = threading.Event()
+            self.shutdown_called = False
+
+        def execute(self, code, variables=None):
+            self.tools["parent_tool"](arg=1)  # pauses; returns once resume answers
+            self._killed.wait(30)  # then blocks like code that never returns control
+            raise CodeInterpreterError("Python worker exited unexpectedly.")
+
+        def shutdown(self):
+            self.shutdown_called = True
+            self._killed.set()
+
+    interp = _PausingThenBlocking()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    gated = _GatedReplies()
+    nested._replies = gated  # hold the worker at _replies.get until we open the gate
+    call = nested.execute(
+        "parent_tool()",
+        {},
+        {"parent_tool": {"parameters": [{"name": "arg", "kind": "KEYWORD_ONLY", "type": "int"}]}},
+        None,
+    )
+    assert call["call"]["name"] == "parent_tool"  # worker paused at the parent call
+    assert nested._busy and nested._awaiting_reply and not nested._caller_waiting  # worker parked on _replies
+
+    results = []
+
+    def run_resume():
+        results.append(nested.resume({"value": 1}))
+
+    resume_thread = threading.Thread(target=run_resume, daemon=True)
+    resume_thread.start()
+    # Wait until the resume caller has set _caller_waiting (and queued its reply) and parked in _next; the worker
+    # is still parked on the gated _replies.get, so _awaiting_reply is up too. This is the window the fix targets.
+    deadline = time.monotonic() + 10
+    while not (nested._caller_waiting and nested._awaiting_reply) and time.monotonic() < deadline:
+        time.sleep(0)
+    assert nested._caller_waiting and nested._awaiting_reply, "the worker never parked before consuming the reply"
+
+    started = time.monotonic()
+    nested.close()  # must take the caller-waiting (kill-and-abandon) path, not the drain path
+    assert time.monotonic() - started < 10
+    assert interp.shutdown_called  # close killed the interpreter directly rather than draining _events
+    assert not nested._busy
+
+    gated._gate.set()  # release the worker so it can consume the reply and finish (close already killed it)
+    resume_thread.join(10)  # the parked resume caller drains the terminal event close left for it
+    assert not resume_thread.is_alive()
+    assert results and "error" in results[0]
 
 
 # -- the user's custom types, whose values are plain data in the sandbox, and values, which carry their types --------

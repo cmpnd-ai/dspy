@@ -35,7 +35,7 @@ from dspy.primitives.sandbox_guest import (
     signature_spec,
 )
 from dspy.utils.dummies import DummyLM
-from dspy.utils.exceptions import LMProviderError, LMRateLimitError
+from dspy.utils.exceptions import ContextWindowExceededError, LMError, LMProviderError, LMRateLimitError
 
 
 def _host_lm(session=None):
@@ -351,6 +351,47 @@ def test_lm_errors_reach_the_sandbox_without_the_host_lm_credentials():
         message = session._serve_lm("call", prompt="hi")[LM_ERROR_KEY]["message"]
     assert "401: bad key *** for ***" in message and "CANARY" not in message
     assert "CANARY" in str(session.lm_error[0])  # the host keeps the original error
+
+
+def test_context_window_error_crosses_as_its_type_with_the_keyword_only_constructor():
+    # ContextWindowExceededError has a keyword-only ``__init__`` (``def __init__(self, *, message=...)``);
+    # the guest bridge re-raises it by name, so it must build the exception with a keyword ``message=``.
+    from tests.test_utils.engines import failing_lm
+
+    session = SandboxSession({})
+    with dspy.context(lm=failing_lm(ContextWindowExceededError(message="too long", model="dummy"))):
+        host = _host_lm(session)
+        with pytest.raises(ContextWindowExceededError, match=r"\[dspy bridge lm-error #\d+\]") as err:
+            dspy.Predict("question -> answer")(question="hi", lm=host)
+    original, tag = session.lm_error
+    assert isinstance(original, ContextWindowExceededError) and tag in str(err.value)
+
+
+def test_raise_lm_error_preserves_each_errors_type_message_and_tag():
+    from dspy.primitives.sandbox_guest import _raise_lm_error
+
+    tag = "[dspy bridge lm-error #7] boom"
+    cases = [
+        ("ContextWindowExceededError", ContextWindowExceededError),  # keyword-only constructor
+        ("LMRateLimitError", LMRateLimitError),
+        ("LMProviderError", LMProviderError),
+        ("LMUnsupportedFeatureError", dspy.utils.exceptions.LMUnsupportedFeatureError),
+        ("LMStreamAssemblyError", dspy.utils.exceptions.LMStreamAssemblyError),
+    ]
+    for type_name, expected_cls in cases:
+        with pytest.raises(expected_cls) as err:
+            _raise_lm_error({LM_ERROR_KEY: {"type": type_name, "message": tag}})
+        assert tag in str(err.value)  # the tag the host restores by must survive the crossing
+
+    # An unknown type name falls back to LMError, never a TypeError.
+    with pytest.raises(LMError) as err:
+        _raise_lm_error({LM_ERROR_KEY: {"type": "NoSuchLMError", "message": tag}})
+    assert type(err.value) is LMError  # exactly the base, not a more specific subclass
+    assert tag in str(err.value)
+
+    # A value that is not an LM error payload passes through unchanged.
+    assert _raise_lm_error({"answer": "ok"}) == {"answer": "ok"}
+    assert _raise_lm_error(["a", "b"]) == ["a", "b"]
 
 
 def test_prompts_and_options_round_trip_the_wire():

@@ -6,10 +6,9 @@ if TYPE_CHECKING:
     from langchain.tools import BaseTool
 
 
-
 def convert_langchain_tool(tool: "BaseTool") -> Tool:
     """Build a DSPy tool from a LangChain tool.
-    
+
     This function converts a LangChain tool (either created with @tool decorator
     or by subclassing BaseTool) into a DSPy Tool.
 
@@ -19,6 +18,7 @@ def convert_langchain_tool(tool: "BaseTool") -> Tool:
     Returns:
         A DSPy Tool object.
     """
+
     async def func(**kwargs):
         try:
             result = await tool.ainvoke(kwargs)
@@ -29,6 +29,11 @@ def convert_langchain_tool(tool: "BaseTool") -> Tool:
     # Get args_schema from the tool
     # https://python.langchain.com/api_reference/core/tools/langchain_core.tools.base.BaseTool.html#langchain_core.tools.base.BaseTool.args_schema
     args_schema = tool.args_schema
+    if args_schema is None:
+        # LangChain allows `args_schema` to be unset (None), in which case it infers the input
+        # schema from the `_run`/`_arun` signature. `tool_call_schema` exposes that inferred
+        # schema as a pydantic model suitable for `model_json_schema()` / `model_fields`.
+        args_schema = tool.tool_call_schema
     args, _, arg_desc = convert_input_schema_to_tool_args(args_schema.model_json_schema())
 
     # The args_schema of Langchain tool is a pydantic model, so we can get the type hints from the model fields
@@ -37,11 +42,4 @@ def convert_langchain_tool(tool: "BaseTool") -> Tool:
         for key, field in args_schema.model_fields.items()
     }
 
-    return Tool(
-        func=func,
-        name=tool.name,
-        desc=tool.description,
-        args=args,
-        arg_types=arg_types,
-        arg_desc=arg_desc
-    )
+    return Tool(func=func, name=tool.name, desc=tool.description, args=args, arg_types=arg_types, arg_desc=arg_desc)

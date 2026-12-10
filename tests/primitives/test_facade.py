@@ -696,6 +696,64 @@ def test_closing_a_running_nested_interpreter_resets_state_even_if_shutdown_fail
     assert results and "error" in results[0]
 
 
+def test_closing_a_nested_interpreter_leaves_the_terminal_event_for_a_parked_resume_caller():
+    # A caller parked in _next on _events (here a resume whose reply the worker is still running) owns _events:
+    # close must kill the worker and let that caller drain the single terminal event, not drain _events itself and
+    # strand the caller. ``_awaiting_reply`` is already down by the time the worker is running, so a drain decision
+    # keyed on it would race the resume caller for the terminal event.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    class _PausingThenBlocking:
+        """Pauses at a parent call; after resume it blocks like running code until shutdown kills it."""
+
+        def __init__(self):
+            self.tools: dict = {}
+            self._resumed = threading.Event()
+            self._killed = threading.Event()
+            self.shutdown_called = False
+
+        def execute(self, code, variables=None):
+            self.tools["parent_tool"](arg=1)  # pauses; returns once resume answers
+            self._resumed.set()
+            self._killed.wait(30)  # then blocks like code that never returns control
+            raise CodeInterpreterError("Python worker exited unexpectedly.")
+
+        def shutdown(self):
+            self.shutdown_called = True
+            self._killed.set()
+
+    interp = _PausingThenBlocking()
+    nested = _NestedInterpreter(interp, {}, HostValues())
+    call = nested.execute(
+        "parent_tool()",
+        {},
+        {"parent_tool": {"parameters": [{"name": "arg", "kind": "KEYWORD_ONLY", "type": "int"}]}},
+        None,
+    )
+    assert call["call"]["name"] == "parent_tool"  # worker paused at the parent call
+    assert nested._busy and not nested._caller_waiting  # the execute caller returned; no one owns _events
+
+    results = []
+
+    def run_resume():
+        results.append(nested.resume({"value": 1}))
+
+    resume_thread = threading.Thread(target=run_resume, daemon=True)
+    resume_thread.start()
+    assert interp._resumed.wait(10)  # worker resumed and is now blocked (a caller owns _events)
+    assert nested._busy and nested._caller_waiting
+
+    started = time.monotonic()
+    nested.close()  # must not hang and must not steal the resume caller's terminal event
+    assert time.monotonic() - started < 10
+    assert interp.shutdown_called  # close killed the interpreter directly rather than draining
+    assert not nested._busy
+
+    resume_thread.join(10)  # the parked resume caller drains the event close left for it
+    assert not resume_thread.is_alive()
+    assert results and "error" in results[0]
+
+
 # -- the user's custom types, whose values are plain data in the sandbox, and values, which carry their types --------
 
 

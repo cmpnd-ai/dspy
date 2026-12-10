@@ -83,7 +83,7 @@ def _estimate_cost(response, *, provider, requested_model, request=None, namespa
     suffix = f"_{tier}" if tier else ""
 
     def price(key, *, fallback=None, long_write=False):
-        duration = "_above_1hr" if long_write else ""
+        duration = ("_above_1hr" if anthropic else "_above_12hr") if long_write else ""
         # Each billed dimension and service tier owns its thresholds. An audio
         # threshold must not make an otherwise flat text rate disappear.
         for name in (key, fallback) if fallback and not duration else (key,):
@@ -97,7 +97,7 @@ def _estimate_cost(response, *, provider, requested_model, request=None, namespa
         return None
 
     long_write = bool(request is not None and request.config.cache is not None
-                      and request.config.cache.retention == "long" and anthropic)
+                      and request.config.cache.retention == "long")
     dimensions = [
         (inputs, price("input_cost_per_token")),
         (outputs, price("output_cost_per_token")),

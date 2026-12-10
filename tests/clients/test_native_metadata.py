@@ -8,7 +8,7 @@ import pytest
 import dspy
 import dspy.clients.model_metadata as metadata
 from dspy.clients.costs import estimate_cost
-from dspy.lm15 import Config, Message, Request, Response, Usage
+from dspy.lm15 import CacheConfig, Config, Message, Request, Response, Usage
 
 
 @pytest.fixture(autouse=True)
@@ -171,6 +171,48 @@ def test_gemini_reasoning_is_part_of_canonical_output(token_rates):
     response = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40, reasoning_tokens=10)
     cost, _ = estimate_cost(response, provider="gemini", requested_model=response.model)
     assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_long_cache_retention_write_uses_provider_duration_rate(monkeypatch, provider):
+    base, above_12hr, above_1hr = 5e-6, 1e-5, 6e-6
+    monkeypatch.setattr(metadata, "_data", {f"{provider}/test": {
+        "input_cost_per_token": 4e-6,
+        "output_cost_per_token": 2e-5,
+        "cache_creation_input_token_cost": base,
+        "cache_creation_input_token_cost_above_12hr": above_12hr,
+        "cache_creation_input_token_cost_above_1hr": above_1hr,
+    }})
+    response = answer("test", input_tokens=1000, cache_write_tokens=500, output_tokens=100)
+    request = Request(model="test", messages=(Message.user("hi"),),
+                      config=Config(cache=CacheConfig(retention="long")))
+    cost, details = estimate_cost(response, provider=provider, requested_model="test", request=request)
+    long_rate = above_1hr if provider == "anthropic" else above_12hr
+    assert cost == pytest.approx(500 * 4e-6 + 500 * long_rate + 100 * 2e-5)
+    assert details["kind"] == "estimate"
+    short_request = Request(model="test", messages=(Message.user("hi"),), config=Config(cache=CacheConfig()))
+    short_cost, _ = estimate_cost(response, provider=provider, requested_model="test", request=short_request)
+    assert short_cost == pytest.approx(500 * 4e-6 + 500 * base + 100 * 2e-5)
+    assert short_cost != cost
+
+
+def test_long_cache_retention_without_duration_rate_is_unknown(monkeypatch):
+    monkeypatch.setattr(metadata, "_data", {"gemini/test": {
+        "input_cost_per_token": 3e-7,
+        "output_cost_per_token": 2.5e-6,
+        "cache_creation_input_token_cost": 3e-7,
+    }})
+    response = answer("test", input_tokens=1000, cache_write_tokens=500, output_tokens=30)
+    request = Request(model="test", messages=(Message.user("hi"),),
+                      config=Config(cache=CacheConfig(retention="long")))
+    cost, details = estimate_cost(response, provider="vertex", requested_model="test", request=request)
+    assert cost is None
+    assert details["kind"] == "unknown"
+    short_request = Request(model="test", messages=(Message.user("hi"),), config=Config(cache=CacheConfig()))
+    short_cost, short_details = estimate_cost(response, provider="vertex", requested_model="test",
+                                              request=short_request)
+    assert short_cost == pytest.approx(500 * 3e-7 + 500 * 3e-7 + 30 * 2.5e-6)
+    assert short_details["kind"] == "estimate"
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])

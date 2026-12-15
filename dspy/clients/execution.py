@@ -546,6 +546,37 @@ async def aexecute(lm, call):
         raise
 
 
+def _history_request(lm, request):
+    """Share immutable messages retained across agent turns without changing the engine request."""
+    from dspy.lm15 import TextPart, ToolResultPart
+
+    recent = getattr(lm, "history", ())[-1:]
+    previous = recent[0].get("request") if recent and isinstance(recent[0], dict) else None
+    if not isinstance(previous, Request):
+        return request
+
+    def shareable(part):
+        if part.continuation:
+            return False
+        if type(part) is TextPart:
+            return True
+        return type(part) is ToolResultPart and all(
+            type(item) is TextPart and not item.continuation for item in part.content
+        )
+
+    # Tool arguments and continuation payloads can contain JSON numbers and
+    # booleans. Python treats 1 and True as equal, so keep those messages separate.
+    messages = list(request.messages)
+    changed = False
+    for i, (old, new) in enumerate(zip(previous.messages, messages, strict=False)):
+        if old is new or new.continuation or not all(shareable(part) for part in new.parts):
+            continue
+        if old == new:
+            messages[i] = old
+            changed = True
+    return replace(request, messages=tuple(messages)) if changed else request
+
+
 def finalize(lm, call, result):
     if not result.cache_hit and settings.usage_tracker:
         settings.usage_tracker.add_usage(lm.model, result.usage)
@@ -555,9 +586,10 @@ def finalize(lm, call, result):
 
         from dspy.clients.lm15_boundary import history_messages
 
-        entry = {"prompt": call.prompt, "messages": history_messages(call.request),
+        request = _history_request(lm, call.request)
+        entry = {"prompt": call.prompt, "messages": history_messages(request),
                  "kwargs": {key: val for key, val in call.options.items() if not key.startswith("api_")},
-                 "request": call.request,
+                 "request": request,
                  "response": result.responses[0] if len(result.responses) == 1 else result.responses,
                  "outputs": result.outputs, "usage": result.usage, "cost": result.cost,
                  "timestamp": datetime.datetime.now().isoformat(), "uuid": str(uuid.uuid4()),

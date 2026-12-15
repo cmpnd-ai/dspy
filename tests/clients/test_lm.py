@@ -628,3 +628,31 @@ def test_auto_native_spelling_keeps_react_capabilities_on_compatibility(engine, 
     assert calls[0]["tools"][0]["name"] == "submit"
     assert calls[0]["reasoning"]["effort"] == "low"
     lm.close()
+
+
+def test_history_shares_immutable_messages_and_keeps_display_edits_local():
+    lm = recording_lm([make_lm_response("first"), make_lm_response("second")])
+    first = Request(model=lm.model, messages=[Message.user("x" * 800), Message.assistant("old")])
+    second = Request(model=lm.model, messages=[Message.user("x" * 800), Message.assistant("new")])
+    lm(first)
+    lm(second)
+    before, after = lm.history
+    assert before["request"] == first
+    assert after["request"] == second
+    assert before["request"].messages[0] is after["request"].messages[0]
+    before["messages"][0]["content"] = "edited"
+    assert after["messages"][0]["content"] == "x" * 800
+    assert second.messages[0] is not first.messages[0]
+
+
+def test_history_reuses_tool_results_without_coercing_tool_inputs():
+    from dspy.lm15 import ToolCallPart
+
+    lm = recording_lm([make_lm_response("first"), make_lm_response("second")])
+    for value in (True, 1):
+        call = ToolCallPart(id="lookup", name="lookup", input={"key": value})
+        lm(Request(model=lm.model, messages=[Message.assistant(call), Message.tool("lookup", "x" * 800)]))
+    first, second = (entry["request"] for entry in lm.history)
+    assert first.messages[1] is second.messages[1]
+    assert first.messages[0].parts[0].input["key"] is True
+    assert type(second.messages[0].parts[0].input["key"]) is int

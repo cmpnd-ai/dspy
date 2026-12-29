@@ -1,0 +1,41 @@
+run,candidates,program_runs,comparisons,kept
+finer-flex-rlm-900-s0,9,570,11,the program as it was
+finer-flex-rlm-900-s1,2,120,4,the program as it was
+finer-flex-rlm-900-s2,6,355,10,c5
+finer-rlm-900-s0,3,201,4,the program as it was
+finer-rlm-900-s1,9,653,17,the program as it was
+finer-rlm-900-s2,9,503,19,the program as it was
+finer-sol-flex-rlm-900-s0,4,369,4,the program as it was
+finer-sol-rlm-900-s0,7,849,7,the program as it was
+lawbench-flex-rlm-900-s0,9,426,12,the program as it was
+lawbench-flex-rlm-900-s1,12,939,17,the program as it was
+lawbench-flex-rlm-900-s2,9,537,19,c3
+lawbench-rlm-900-s0,7,375,6,the program as it was
+lawbench-rlm-900-s1,9,497,14,c8
+lawbench-rlm-900-s2,11,580,18,c8
+lawbench-sol-flex-rlm-900-s0,8,558,10,c3
+lawbench-sol-rlm-900-s0,9,898,11,c8
+s2d-flex-rlm-900-s0,7,395,9,c3
+s2d-flex-rlm-900-s1,13,960,17,c11
+s2d-flex-rlm-900-s2,10,722,19,c9
+s2d-rlm-900-s0,11,644,13,c9
+s2d-rlm-900-s1,8,506,11,c6
+s2d-rlm-900-s2,7,516,12,c6
+s2d-sol-flex-rlm-900-s0,9,698,14,c8
+s2d-sol-rlm-900-s0,13,795,21,c12
+scicite-flex-rlm-900-s0,16,950,19,c14
+scicite-flex-rlm-900-s1,11,332,9,c8
+scicite-flex-rlm-900-s2,9,528,10,the program as it was
+scicite-rlm-900-s0,9,575,14,the program as it was
+scicite-rlm-900-s1,7,403,7,the program as it was
+scicite-rlm-900-s2,10,554,17,the program as it was
+scicite-sol-flex-rlm-900-s0,6,345,5,c5
+scicite-sol-rlm-900-s0,8,858,12,the program as it was
+uspto-flex-rlm-900-s0,6,332,5,the program as it was
+uspto-flex-rlm-900-s1,6,300,8,the program as it was
+uspto-flex-rlm-900-s2,8,385,10,the program as it was
+uspto-rlm-900-s0,10,648,18,the program as it was
+uspto-rlm-900-s1,4,210,5,c2
+uspto-rlm-900-s2,5,336,8,c2
+uspto-sol-flex-rlm-900-s0,19,902,19,the program as it was
+uspto-sol-rlm-900-s0,14,928,14,c3
